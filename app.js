@@ -2133,7 +2133,8 @@ async function prepImage(bmp, crop = null, scale = 1, angle = 0, bin = false) {
 
 // Card numbers look like "060/131", "4/102", "TG05/TG30" or "GG01/GG70".
 function findNumbers(text) {
-  const t = text.replace(/[|\\]/g, '/').replace(/(\d)\s*[Il1]\s*(?=\d{2,3}\b)/g, '$1/');
+  const t = text.replace(/[|\\]/g, '/').replace(/(\d)\s*[Il1]\s*(?=\d{2,3}\b)/g, '$1/')
+    .replace(/([A-Za-z])(\d{3}\s*\/\s*\d{2,3})/g, '$1 $2'); // set code stuck to the number: "SV2A006/165"
   const out = [], re = /\b([A-Z]{0,3}\d{1,3})\s*\/\s*([A-Z]{0,3}\d{2,3})\b/gi;
   let m;
   while ((m = re.exec(t))) {
@@ -2154,6 +2155,47 @@ function findNumbers(text) {
 
 // Set codes printed at the bottom of newer cards (e.g. "PAL EN 112/193"), from the card database.
 const SET_CODES = new Map('2011bw=MCD11;2012bw=MCD12;2014xy=MCD14;2015xy=MCD15;2016xy=MCD16;2017sm=MCD17;2018sm=MCD18;2019sm=MCD19;2021swsh=MCD21;2022swsh=MCD22;2023sv=MCD23;2024sv=MCD24;30th-c=30C;30th=30C;base1=BS;base2=JU;base3=FO;base4=B2;base5=RO;bw10=PLB;bw11=LTR;bw1=BLW;bw2=EP;bw3=NVI;bw4=NXD;bw5=DEX;bw6=DRX;bw7=BCR;bw8=PLS;bw9=PLF;bwp=BWP;cel25=CEL;cel25cc=CEL:CC;col1=COL;dc1=DCR;det1=DET;dp1=DP;dp2=MT;dp3=SW;dp4=GE;dp5=MD;dp6=LA;dp7=SF;dv1=DRV;ecard1=EX;ecard2=AQ;ecard3=SK;ex14=CG;ex15=DF;ex16=PK;ex1=RS;ex2=SS;ex3=DR;ex4=MA;ex5=HL;ex6=RG;ex7=TR;ex8=DX;ex9=EM;fut2020=FUT20;g1=GEN;gym1=G1;gym2=G2;hgss1=HS;hgss2=UL;hgss3=UND;hgss4=TRI;lc=LC;me01=MEG;me02.5=ASC;me02=PFL;me03=POR;me04=CRI;me05=PBL;me06=DLR;mee=MEE;mep=MEP;mfb=MFB;neo1=N1;neo2=N2;neo3=N3;neo4=N4;pl1=PL;pl2=RR;pl3=SV;pl4=AR;pop1=P1;pop2=P2;pop4=P4;pop5=P5;pop6=P6;pop7=P7;pop8=P8;pop9=P9;ru1=RM;si1=SI;sm10=UNB;sm115=HIF;sm11=UNM;sm12=CEC;sm1=SUM;sm2=GRI;sm3.5=SLG;sm3=BUS;sm4=CIN;sm5=UPR;sm6=FLI;sm7.5=DRM;sm7=CES;sm8=LOT;sm9=TEU;smp=SMP;sv01=SVI;sv02=PAL;sv03.5=MEW;sv03=OBF;sv04.5=PAF;sv04=PAR;sv05=TEF;sv06.5=SFA;sv06=TWM;sv07=SCR;sv08.5=PRE;sv08=SSP;sv09=JTG;sv10.5b=BLK;sv10.5w=WHT;sv10=DRI;sve=SVE;svp=SVP;swsh10.5=PGO;swsh10=ASR;swsh10tg=ASR:TG;swsh11=LOR;swsh11tg=LOR:TG;swsh12.5=CRZ;swsh12.5gg=CRZ:GG;swsh12=SIT;swsh12tg=SIT:TG;swsh1=SSH;swsh2=RCL;swsh3.5=CPA;swsh3=DAA;swsh4.5=SHF;swsh4.5sv=SHF:SV;swsh4=VIV;swsh5=BST;swsh6=CRE;swsh7=EVS;swsh8=FST;swsh9=BRS;swsh9tg=BRS:TG;tk-bw-e=TK5E;tk-bw-z=TK5Z;tk-dp-l=TK3L;tk-dp-m=TK3M;tk-ex-latia=TK1A;tk-ex-latio=TK1O;tk-hs-g=TK4G;tk-hs-r=TK4R;tk-sm-l=TK10L;tk-sm-r=TK10A;tk-xy-b=TK7A;tk-xy-latia=TK8A;tk-xy-latio=TK8O;tk-xy-n=TK6N;tk-xy-p=TK9P;tk-xy-su=TK9S;tk-xy-sy=TK6S;tk-xy-w=TK7B;xy0=KSS;xy10=FCO;xy11=STS;xy12=EVO;xy1=XY;xy2=FLF;xy3=FFI;xy4=PHF;xy5=PRC;xy6=ROS;xy7=AOR;xy8=BKT;xy9=BKP;xyp=XYP'.split(';').map(s => s.split('=').reverse()));
+// Asian card matching for the scanner. Searches the language you last browsed in Sets first (Japanese by default).
+async function asianSetIndex(lang) {
+  const eras = await loadLangEras(lang);
+  const byCode = new Map(), list = [];
+  eras.forEach(e => e.sets.forEach(s => { list.push(s); if (s.code) byCode.set(s.code.toUpperCase(), s); }));
+  return { byCode, list };
+}
+async function asianMatches(text, byId, englishSure) {
+  const nums = findNumbers(text);
+  const langs = [...new Set([asiaLang || 'ja', 'ja'])];
+  const upper = text.toUpperCase();
+  const preferAsia = setLang !== 'en';
+  await ensureAsiaNames().catch(() => {});
+  for (const lang of langs) {
+    const { byCode, list } = await asianSetIndex(lang);
+    // Set codes like SV2a, S12a, SM11b, M2a appear as their own word (often run together with the number).
+    const tokens = new Set(upper.match(/(?<![A-Z0-9])[A-Z]{1,3}\d{0,2}[A-Z+]?(?=\s|\d{3}\/|$)/g) || []);
+    const coded = [...tokens].map(t => byCode.get(t)).filter(Boolean);
+    const put = (c, set, score, codeOk) => {
+      const name = asiaCardEn(c.name) ? `${asiaCardEn(c.name)} (${c.name})` : c.name;
+      const setName = `${asiaSetEn(stripLang(set.id), set.name)} (${langLabel(lang)})`;
+      const prev = byId.get(c.id);
+      if (!prev || prev.score < score) byId.set(c.id, { ...c, name, setName, score, nameOk: false, numOk: true, codeOk });
+    };
+    for (const s of coded.slice(0, 4)) {
+      const set = await getSet(s.id).catch(() => null);
+      (set?.cards || []).forEach(c => { if (nums.some(n => normId(c.localId) === normId(n.local))) put(c, set, 16 + (preferAsia ? 2 : 0), true); });
+    }
+    // No code read: sets with that many cards, newest first — less sure; the artwork check decides.
+    if (!coded.length && (preferAsia || !englishSure)) {
+      for (const n of nums.filter(n => !/[A-Z]/.test(n.total))) {
+        const total = parseInt(n.total, 10);
+        const cand = list.filter(s => s.official === total).slice(0, 8);
+        const sets = await Promise.all(cand.map(s => getSet(s.id).catch(() => null)));
+        sets.forEach(set => (set?.cards || []).forEach(c => { if (normId(c.localId) === normId(n.local)) put(c, set, preferAsia ? 13 : 7, false); }));
+      }
+    }
+    if ([...byId.values()].some(c => langOf(c.id) === lang && c.codeOk)) break;
+  }
+}
+
 // Could `real` (a set's card count) have been misread as `read`? One digit dropped, added or changed.
 function totalLooksLike(real, read) {
   if (real.length === read.length) return [...real].filter((ch, i) => ch !== read[i]).length === 1;
@@ -2268,6 +2310,11 @@ async function matchScan(text, nameText = '') {
       break;
     }
   }
+
+  // 3) Japanese, Chinese and Korean cards: they print the set code and number in the corner ("SV2a 006/165").
+  //    The code + number is unique, so it's a sure match even though the reader can't read the Japanese name.
+  try { await asianMatches(text, byId, englishSure()); } catch { /* Asian sets couldn't load: English only */ }
+  function englishSure() { const t = [...byId.values()].sort((a, b) => b.score - a.score)[0]; return !!(t && t.nameOk && t.numOk); }
 
   return [...byId.values()]
     .sort((a, b) => b.score - a.score || (setOrder.get(setIdOf(b.id)) ?? -1) - (setOrder.get(setIdOf(a.id)) ?? -1))
