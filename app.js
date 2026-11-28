@@ -3957,6 +3957,27 @@ $('#bottomNav').addEventListener('click', e => {
 });
 
 // =====================================================================
+// While any pop-up is open, freeze the page behind it (iPhone otherwise scrolls the page
+// when you scroll inside the pop-up), then put you back where you were when it closes.
+// =====================================================================
+let lockedScrollY = null;
+function updateScrollLock() {
+  const open = [...document.querySelectorAll('dialog')].some(d => d.open);
+  if (open && lockedScrollY == null) {
+    lockedScrollY = window.scrollY;
+    document.body.style.top = `-${lockedScrollY}px`;
+    document.body.classList.add('no-scroll');
+  } else if (!open && lockedScrollY != null) {
+    document.body.classList.remove('no-scroll');
+    document.body.style.top = '';
+    window.scrollTo(0, lockedScrollY);
+    lockedScrollY = null;
+  }
+}
+const dialogWatch = new MutationObserver(updateScrollLock);
+document.querySelectorAll('dialog').forEach(d => dialogWatch.observe(d, { attributes: true, attributeFilter: ['open'] }));
+
+// =====================================================================
 // Start
 // =====================================================================
 showPage(page, { scroll: false });
