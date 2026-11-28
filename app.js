@@ -2154,7 +2154,15 @@ function findNumbers(text) {
 
 // Set codes printed at the bottom of newer cards (e.g. "PAL EN 112/193"), from the card database.
 const SET_CODES = new Map('2011bw=MCD11;2012bw=MCD12;2014xy=MCD14;2015xy=MCD15;2016xy=MCD16;2017sm=MCD17;2018sm=MCD18;2019sm=MCD19;2021swsh=MCD21;2022swsh=MCD22;2023sv=MCD23;2024sv=MCD24;30th-c=30C;30th=30C;base1=BS;base2=JU;base3=FO;base4=B2;base5=RO;bw10=PLB;bw11=LTR;bw1=BLW;bw2=EP;bw3=NVI;bw4=NXD;bw5=DEX;bw6=DRX;bw7=BCR;bw8=PLS;bw9=PLF;bwp=BWP;cel25=CEL;cel25cc=CEL:CC;col1=COL;dc1=DCR;det1=DET;dp1=DP;dp2=MT;dp3=SW;dp4=GE;dp5=MD;dp6=LA;dp7=SF;dv1=DRV;ecard1=EX;ecard2=AQ;ecard3=SK;ex14=CG;ex15=DF;ex16=PK;ex1=RS;ex2=SS;ex3=DR;ex4=MA;ex5=HL;ex6=RG;ex7=TR;ex8=DX;ex9=EM;fut2020=FUT20;g1=GEN;gym1=G1;gym2=G2;hgss1=HS;hgss2=UL;hgss3=UND;hgss4=TRI;lc=LC;me01=MEG;me02.5=ASC;me02=PFL;me03=POR;me04=CRI;me05=PBL;me06=DLR;mee=MEE;mep=MEP;mfb=MFB;neo1=N1;neo2=N2;neo3=N3;neo4=N4;pl1=PL;pl2=RR;pl3=SV;pl4=AR;pop1=P1;pop2=P2;pop4=P4;pop5=P5;pop6=P6;pop7=P7;pop8=P8;pop9=P9;ru1=RM;si1=SI;sm10=UNB;sm115=HIF;sm11=UNM;sm12=CEC;sm1=SUM;sm2=GRI;sm3.5=SLG;sm3=BUS;sm4=CIN;sm5=UPR;sm6=FLI;sm7.5=DRM;sm7=CES;sm8=LOT;sm9=TEU;smp=SMP;sv01=SVI;sv02=PAL;sv03.5=MEW;sv03=OBF;sv04.5=PAF;sv04=PAR;sv05=TEF;sv06.5=SFA;sv06=TWM;sv07=SCR;sv08.5=PRE;sv08=SSP;sv09=JTG;sv10.5b=BLK;sv10.5w=WHT;sv10=DRI;sve=SVE;svp=SVP;swsh10.5=PGO;swsh10=ASR;swsh10tg=ASR:TG;swsh11=LOR;swsh11tg=LOR:TG;swsh12.5=CRZ;swsh12.5gg=CRZ:GG;swsh12=SIT;swsh12tg=SIT:TG;swsh1=SSH;swsh2=RCL;swsh3.5=CPA;swsh3=DAA;swsh4.5=SHF;swsh4.5sv=SHF:SV;swsh4=VIV;swsh5=BST;swsh6=CRE;swsh7=EVS;swsh8=FST;swsh9=BRS;swsh9tg=BRS:TG;tk-bw-e=TK5E;tk-bw-z=TK5Z;tk-dp-l=TK3L;tk-dp-m=TK3M;tk-ex-latia=TK1A;tk-ex-latio=TK1O;tk-hs-g=TK4G;tk-hs-r=TK4R;tk-sm-l=TK10L;tk-sm-r=TK10A;tk-xy-b=TK7A;tk-xy-latia=TK8A;tk-xy-latio=TK8O;tk-xy-n=TK6N;tk-xy-p=TK9P;tk-xy-su=TK9S;tk-xy-sy=TK6S;tk-xy-w=TK7B;xy0=KSS;xy10=FCO;xy11=STS;xy12=EVO;xy1=XY;xy2=FLF;xy3=FFI;xy4=PHF;xy5=PRC;xy6=ROS;xy7=AOR;xy8=BKT;xy9=BKP;xyp=XYP'.split(';').map(s => s.split('=').reverse()));
-const normId = s => String(s).toUpperCase().replace(/^([A-Z]*)0+(?=\d)/, '$1');
+// Could `real` (a set's card count) have been misread as `read`? One digit dropped, added or changed.
+function totalLooksLike(real, read) {
+  if (real.length === read.length) return [...real].filter((ch, i) => ch !== read[i]).length === 1;
+  if (Math.abs(real.length - read.length) !== 1) return false;
+  const [long, short] = real.length > read.length ? [real, read] : [read, real];
+  for (let i = 0; i < long.length; i++) if (long.slice(0, i) + long.slice(i + 1) === short) return true;
+  return false;
+}
+const normId = s =>String(s).toUpperCase().replace(/^([A-Z]*)0+(?=\d)/, '$1');
 // A number counts only if some set actually has that many cards (or it's a TG/GG-style number).
 const plausibleNumber = text => findNumbers(text).some(n =>
   /[A-Z]/.test(n.total) || sets.some(s => s.official === parseInt(n.total, 10)));
@@ -2226,12 +2234,17 @@ async function matchScan(text, nameText = '') {
     const totalNum = parseInt(total.replace(/\D/g, ''), 10);
     const prefix = total.replace(/\d/g, '');
     const cand = sets.filter(s => prefix ? true : s.official === totalNum).reverse().slice(0, prefix ? 40 : 15);
-    const lists = await Promise.all(cand.map(s => getSet(s.id).catch(() => null)));
-    lists.forEach(set => {
+    // The set total is often misread by one digit ("138/95" for 138/195): also try those sets, a little less sure.
+    // The artwork check afterwards picks the right one.
+    const near = prefix ? [] : sets.filter(s => s.official && s.official !== totalNum && totalLooksLike(String(s.official), String(totalNum))
+      && parseInt(local.replace(/\D/g, ''), 10) <= s.official * 1.6).reverse().slice(0, 12);
+    const lists = await Promise.all([...cand, ...near].map(s => getSet(s.id).then(set => ({ set, close: near.includes(s) })).catch(() => null)));
+    lists.forEach(entry => {
+      const set = entry?.set, close = entry?.close;
       if (!set) return;
       if (prefix && !(set.cards || []).some(c => normId(c.localId).startsWith(prefix))) return;
       (set.cards || []).forEach(c => {
-        if (normId(c.localId) === normId(local)) add(c, set.name, n.fuzzy ? 9 : 12);
+        if (normId(c.localId) === normId(local)) add(c, set.name, close ? 8 : n.fuzzy ? 9 : 12);
         else if (nameScore(c.name) >= 4) add(c, set.name, 2 + (digits.has(String(parseInt(c.localId, 10))) ? 3 : nearNumber(c.localId)));
       });
     });
@@ -2340,7 +2353,111 @@ async function identifyCard(bmp, { cropped = false, onProgress = () => {} } = {}
       if (plausibleNumber(text) && (await matchScan(text)).some(m => m.best)) break;
     }
     const nameText = await read(...namePass) + '\n' + await read(...namePass.slice(0, 3), false, true);
-    return { matches: await matchScan(text, nameText), text, tilt };
+    let matches = await matchScan(text, nameText);
+    onProgress(passes.length, passes.length, 'Comparing the artwork…');
+    try { matches = await rankByArtwork(bmp, matches, { cropped }); } catch { /* keep the text-only ranking */ }
+    return { matches, text, tilt };
+}
+
+// ---------------------------------------------------------------------
+// Picture matching: compare the artwork in your photo with the official pictures of the likely cards.
+// Lighting is evened out first (each colour channel scaled to the same average and spread), so a dim
+// or yellow-lit photo still lines up with the clean official image.
+// ---------------------------------------------------------------------
+const ART_BOX = { x: 0.09, y: 0.11, w: 0.82, h: 0.40 };   // where the artwork sits on a card
+const ART_W = 24, ART_H = 14;
+const artCache = new Map();                              // cardId -> fingerprint (or null if no picture)
+
+// A small, lighting-independent fingerprint of the artwork: a tiny colour picture + a colour histogram.
+function artFingerprint(src, box) {
+  const c = document.createElement('canvas'); c.width = ART_W; c.height = ART_H;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, box.x, box.y, box.w, box.h, 0, 0, ART_W, ART_H);
+  const d = g.getImageData(0, 0, ART_W, ART_H).data, n = ART_W * ART_H;
+  const v = new Float32Array(n * 3);
+  for (let ch = 0; ch < 3; ch++) {
+    let sum = 0, sq = 0;
+    for (let i = 0; i < n; i++) { const x = d[i * 4 + ch]; sum += x; sq += x * x; }
+    const mean = sum / n, sd = Math.sqrt(Math.max(1, sq / n - mean * mean));
+    for (let i = 0; i < n; i++) v[i * 3 + ch] = (d[i * 4 + ch] - mean) / sd;
+  }
+  // Hue histogram (12 bins, weighted by how colourful each pixel is) — tough against blur and small misalignment.
+  const hist = new Float32Array(12);
+  for (let i = 0; i < n; i++) {
+    const r = d[i * 4] / 255, gg = d[i * 4 + 1] / 255, b = d[i * 4 + 2] / 255;
+    const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), s = mx - mn;
+    if (s < 0.08) continue;
+    let h = mx === r ? ((gg - b) / s) % 6 : mx === gg ? (b - r) / s + 2 : (r - gg) / s + 4;
+    if (h < 0) h += 6;
+    hist[Math.floor(h * 2) % 12] += s;
+  }
+  const hs = hist.reduce((a, x) => a + x, 0) || 1;
+  for (let i = 0; i < 12; i++) hist[i] /= hs;
+  return { v, hist };
+}
+
+function artSimilarity(a, b) {
+  let dot = 0;
+  for (let i = 0; i < a.v.length; i++) dot += a.v[i] * b.v[i];
+  const corr = dot / a.v.length;                       // -1 … 1
+  let inter = 0;
+  for (let i = 0; i < 12; i++) inter += Math.min(a.hist[i], b.hist[i]); // 0 … 1
+  return 0.7 * corr + 0.3 * (inter * 2 - 1);
+}
+
+// Load a card's official picture in a way the page is allowed to read, trying each picture address in turn.
+function loadArtImage(url) {
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => res(img);
+    img.onerror = () => rej(new Error('no picture'));
+    img.src = url;
+  });
+}
+async function cardArt(c) {
+  if (artCache.has(c.id)) return artCache.get(c.id);
+  let fp = null;
+  for (const url of cardImageUrls(c.id, c.image, false)) {
+    try {
+      const img = await loadArtImage(url);
+      const W = img.naturalWidth, H = img.naturalHeight;
+      fp = artFingerprint(img, { x: W * ART_BOX.x, y: H * ART_BOX.y, w: W * ART_BOX.w, h: H * ART_BOX.h });
+      break;
+    } catch { /* not readable here: try the next address */ }
+  }
+  artCache.set(c.id, fp);
+  return fp;
+}
+
+async function rankByArtwork(bmp, matches, { cropped = false } = {}) {
+  if (!matches.length) return matches;
+  // The in-app camera keeps a 4% margin around the card frame; take it off so the photo lines up with the official picture.
+  const m = cropped ? 0.04 / 1.08 : 0;
+  const W = bmp.width * (1 - 2 * m), H = bmp.height * (1 - 2 * m), ox = bmp.width * m, oy = bmp.height * m;
+  const mine = artFingerprint(bmp, { x: ox + W * ART_BOX.x, y: oy + H * ART_BOX.y, w: W * ART_BOX.w, h: H * ART_BOX.h });
+  // The text's top picks, plus any card whose number matched exactly even if the text ranked it low.
+  const cands = [...matches.slice(0, 10)];
+  matches.slice(10).filter(c => c.numOk).slice(0, 6).forEach(c => cands.push(c));
+  const sims = await Promise.all(cands.map(async c => { const fp = await cardArt(c); return fp ? artSimilarity(mine, fp) : null; }));
+  const known = sims.filter(s => s != null);
+  if (!known.length) return matches;                   // no pictures to compare: keep the text result
+  const scored = cands.map((c, i) => ({ ...c, art: sims[i], score: c.score + (sims[i] != null ? sims[i] * 12 : 0) }));
+  scored.sort((a, b) => b.score - a.score);
+  const bestArt = Math.max(...known);
+  const top = scored[0], second = scored[1];
+  const artTop = top.art ?? -1;
+  const artNext = Math.max(-1, ...scored.slice(1).map(c => c.art ?? -1));
+  // Sure when the artwork clearly matches this card and not the others, and the text doesn't contradict it.
+  const artSure = artTop >= 0.55 && artTop - artNext >= 0.15;
+  const textSure = matches[0].best && matches[0].id === top.id;
+  const artDisagrees = bestArt - artTop > 0.15;
+  scored.forEach((c, i) => {
+    c.best = i === 0 && !artDisagrees && (artSure || textSure) && (!second || c.score - second.score >= 2 || artSure);
+  });
+  const used = new Set(cands.map(c => c.id));
+  return [...scored, ...matches.filter(c => !used.has(c.id)).map(c => ({ ...c, best: false }))];
 }
 
 async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality = null } = {}) {
