@@ -270,6 +270,7 @@ async function sendPushes(env, hash, detailed = false) {
 // number, set code and language. Uses Cloudflare Workers AI's free daily allowance
 // (binding AI). Only people with a sync code (or the invite code) can use it.
 const SCAN_MODELS = ['@cf/qwen/qwen3.8-27b'];
+const AI_DAILY_CAP = 120; // AI scans per day for everyone together (resets at midnight UTC). ~57 neurons each = ~6,900 of the free 10,000
 const SCAN_PROMPT = `This is a photo of one trading card (Pokémon TCG), possibly at an angle, with glare, or in Japanese, Chinese or Korean.
 Read what is printed on it and reply with ONLY this JSON, no other text:
 {"name": "card name exactly as printed (keep the original language)", "nameEnglish": "the English name of the card if you know it, else \\"\\"",
@@ -291,12 +292,21 @@ async function handleScan(req, env, url, cors) {
   if (!admin && (!env.SYNC || code.trim().length < 12 || !(await env.SYNC.get(await syncKey(code))))) {
     return json({ error: 'Turn on Back up & sync in Settings to use AI scanning' }, 403, cors);
   }
+  // Hard daily cap, well under Cloudflare's free 10,000 neurons a day (one scan ≈ 57 neurons),
+  // so AI scanning can never cost anything — even if the account were ever moved to a paid plan.
+  const day = new Date().toISOString().slice(0, 10), useKey = 'aiuse:' + day;
+  const used = env.SYNC ? parseInt(await env.SYNC.get(useKey) || '0', 10) : 0;
+  if (used >= AI_DAILY_CAP) {
+    return json({ error: `Today's free AI scans are used up (${AI_DAILY_CAP} a day) — back tomorrow. The phone's own reader still works.`, limit: true }, 429, cors);
+  }
   const type = req.headers.get('Content-Type') || 'image/jpeg';
   const bytes = new Uint8Array(await req.arrayBuffer());
   if (!bytes.length || bytes.length > 3_000_000) return json({ error: 'Send one card photo (JPEG, under 3 MB)' }, 400, cors);
   const dataUrl = `data:${type.split(';')[0]};base64,${base64(bytes)}`;
   const models = url.searchParams.get('model') ? [url.searchParams.get('model')] : SCAN_MODELS;
   let lastErr = '';
+  // Count the scan before running it, so even a failed or slow one counts toward the cap.
+  if (env.SYNC) await env.SYNC.put(useKey, String(used + 1), { expirationTtl: 3 * 86400 });
   for (const model of models) {
     try {
       const out = await env.AI.run(model, {
