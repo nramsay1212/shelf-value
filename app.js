@@ -2355,8 +2355,109 @@ function textTilt(data) {
 }
 
 // Read a card image and show matching cards. `cropped` = the image is just the card (from the in-app camera).
+// ---------------------------------------------------------------------
+// AI reading (your Cloudflare worker's free AI allowance): a vision model reads the card's name,
+// number, set total, set code and language far better than the phone's text reader.
+// ---------------------------------------------------------------------
+async function aiReadCard(bmp) {
+  if (!syncCode()) return null;                       // needs Back up & sync (keeps strangers off your allowance)
+  const k = Math.min(1, 1100 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+  const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.85));
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 45000);
+  try {
+    const r = await fetch(`${syncUrl()}/scan`, { method: 'POST', body: blob, signal: ctrl.signal,
+      headers: { 'Content-Type': 'image/jpeg', 'X-Sync-Code': syncCode() } });
+    const j = await r.json().catch(() => ({}));
+    return r.ok && j.card ? j.card : null;
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+
+// Turn what the AI read into real cards, best first.
+async function aiCandidates(ai) {
+  const num = normId(String(ai.number || '').replace(/^#/, '').trim());
+  const total = parseInt(String(ai.total || '').replace(/\D/g, ''), 10) || 0;
+  const nameEn = String(ai.nameEnglish || ai.name || '').trim(), lower = nameEn.toLowerCase();
+  const code = String(ai.setCode || '').toUpperCase().replace(/\s*EN$/, '').trim();
+  const lang = /^(ja|ko|zh)/.test(ai.language || '') ? (ai.language.startsWith('zh') ? (asiaLang.startsWith('zh') ? asiaLang : 'zh-tw') : ai.language.slice(0, 2)) : 'en';
+  const out = new Map();
+  const put = (c, setName, score, extra = {}) => {
+    const prev = out.get(c.id);
+    if (!prev || prev.score < score) out.set(c.id, { ...c, setName, score, nameOk: true, numOk: true, ...extra });
+  };
+  if (!num) return [];
+  if (lang === 'en') {
+    // a) set code + number ("PAL 112/193")
+    // The code is small print and sometimes misread, so it only counts fully when the name agrees.
+    const nameAgrees = c => !lower || c.name.toLowerCase() === lower || c.name.toLowerCase().includes(lower.split(' ')[0]);
+    const codeSet = SET_CODES.get(code);
+    let codeHit = false;
+    if (codeSet) {
+      const set = await getSet(codeSet).catch(() => null);
+      (set?.cards || []).forEach(c => {
+        if (normId(c.localId) !== num) return;
+        const agrees = nameAgrees(c);
+        codeHit = codeHit || agrees;
+        put(c, set.name, agrees ? 24 : 12, { codeOk: agrees });
+      });
+    }
+    // b) the name, then the number and set size pick the printing (skipped when the code already found it)
+    if (lower && !codeHit) {
+      const cards = await cardsByName(nameEn.replace(/\s+(ex|EX|V|VMAX|VSTAR|GX|BREAK)$/,'')).catch(() => []);
+      cards.forEach(c => {
+        if (normId(c.localId) !== num) return;
+        const s = setById.get(setIdOf(c.id));
+        let score = 10 + (c.name.toLowerCase() === lower ? 6 : c.name.toLowerCase().includes(lower.split(' ')[0]) ? 2 : 0);
+        if (total && s?.official === total) score += 6;
+        else if (total && s?.official && totalLooksLike(String(s.official), String(total))) score += 2;
+        put(c, s?.name || setIdOf(c.id), score);
+      });
+    }
+  } else {
+    await ensureAsiaNames().catch(() => {});
+    const { byCode, list } = await asianSetIndex(lang);
+    const sets = [];
+    if (code && byCode.get(code)) sets.push([byCode.get(code), 18]);
+    if (total) list.filter(s => s.official === total).slice(0, 8).forEach(s => sets.push([s, 12]));
+    for (const [s, base] of sets) {
+      const set = await getSet(s.id).catch(() => null);
+      (set?.cards || []).forEach(c => {
+        if (normId(c.localId) !== num) return;
+        const en = asiaCardEn(c.name).toLowerCase();
+        const score = base + (en && lower && (en === lower || en.includes(lower.split(' ')[0])) ? 6 : 0);
+        put(c, `${asiaSetEn(stripLang(set.id), set.name)} (${langLabel(lang)})`, score,
+          { name: asiaCardEn(c.name) ? `${asiaCardEn(c.name)} (${c.name})` : c.name, codeOk: base >= 18 });
+      });
+    }
+  }
+  const list = [...out.values()].sort((a, b) => b.score - a.score);
+  list.forEach((c, i) => { c.best = i === 0 && c.score >= 16 && (list.length === 1 || c.score - list[1].score >= 4); });
+  return list;
+}
+
 // Read one card image and return the matching cards (best first). Used by single and rapid scans.
-async function identifyCard(bmp, { cropped = false, onProgress = () => {} } = {}) {
+// The AI reads it first; if that gives one clear card we're done, otherwise the phone's own reader joins in.
+async function identifyCard(bmp, opts = {}) {
+  const onProgress = opts.onProgress || (() => {});
+  onProgress(0, 1, 'AI is reading the card…');
+  const slow = setTimeout(() => onProgress(0, 1, 'AI is reading the card… (busy right now, still working)'), 8000);
+  const ai = await aiReadCard(bmp).catch(() => null);
+  clearTimeout(slow);
+  let aiList = [];
+  if (ai) { try { aiList = await aiCandidates(ai); } catch { aiList = []; } }
+  if (aiList[0]?.best) return { matches: aiList, text: `${ai.number}/${ai.total}`, tilt: null, ai };
+  const res = await identifyCardText(bmp, opts);
+  if (!aiList.length) return { ...res, ai };
+  // Both readers: AI candidates first (they're the stronger read), then the rest; the artwork check settles it.
+  const seen = new Set(aiList.map(c => c.id));
+  let merged = [...aiList, ...res.matches.filter(c => !seen.has(c.id)).map(c => ({ ...c, best: false }))];
+  try { merged = await rankByArtwork(bmp, merged, { cropped: opts.cropped }); } catch { /* keep order */ }
+  return { ...res, matches: merged, ai };
+}
+
+async function identifyCardText(bmp, { cropped = false, onProgress = () => {} } = {}) {
     const worker = await getOcr();
     let tilt = null;
     const read = async (crop, scale, angle, withLines = false, bin = false, numbersOnly = false) => {
@@ -2513,7 +2614,7 @@ async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality =
   $('#results').innerHTML = '';
   try {
     setScanStatus(ocrWorker ? 'Reading the card…' : 'Getting the text reader ready (first time only, a few seconds)…');
-    const { matches, text, tilt } = await identifyCard(bmp, { cropped, onProgress: (i, n) => setScanStatus(`Reading the card… (${i}/${n})`) });
+    const { matches, text, tilt } = await identifyCard(bmp, { cropped, onProgress: (i, n, msg) => setScanStatus(msg || `Reading the card… (${i}/${n})`) });
 
     // Flatness warning: from the phone's tilt sensor at capture, or from crooked text in the photo.
     let warn = photoIssue;

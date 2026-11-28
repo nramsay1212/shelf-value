@@ -266,6 +266,61 @@ async function sendPushes(env, hash, detailed = false) {
 }
 
 // ---------------------------------------------------------------------------
+// AI card reading: the app sends a photo of a card, a vision model reads its name,
+// number, set code and language. Uses Cloudflare Workers AI's free daily allowance
+// (binding AI). Only people with a sync code (or the invite code) can use it.
+const SCAN_MODELS = ['@cf/qwen/qwen3.8-27b'];
+const SCAN_PROMPT = `This is a photo of one trading card (Pokémon TCG), possibly at an angle, with glare, or in Japanese, Chinese or Korean.
+Read what is printed on it and reply with ONLY this JSON, no other text:
+{"name": "card name exactly as printed (keep the original language)", "nameEnglish": "the English name of the card if you know it, else \\"\\"",
+ "number": "collector number before the slash at the bottom, e.g. 006 or TG05", "total": "number after the slash, e.g. 165",
+ "setCode": "small set code printed near the number, e.g. PAL, SVI, SV2a, S12a, or \\"\\"", "language": "en | ja | zh | ko",
+ "hp": "HP number or \\"\\"", "confidence": 0 to 1}
+If you cannot read a field, use "". Do not guess numbers you cannot see.`;
+
+function base64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+async function handleScan(req, env, url, cors) {
+  if (!env.AI) return json({ error: 'AI reading is not set up on this worker' }, 503, cors);
+  const code = req.headers.get('X-Sync-Code') || '';
+  const admin = env.INVITE_CODE && req.headers.get('X-Admin') === env.INVITE_CODE;
+  if (!admin && (!env.SYNC || code.trim().length < 12 || !(await env.SYNC.get(await syncKey(code))))) {
+    return json({ error: 'Turn on Back up & sync in Settings to use AI scanning' }, 403, cors);
+  }
+  const type = req.headers.get('Content-Type') || 'image/jpeg';
+  const bytes = new Uint8Array(await req.arrayBuffer());
+  if (!bytes.length || bytes.length > 3_000_000) return json({ error: 'Send one card photo (JPEG, under 3 MB)' }, 400, cors);
+  const dataUrl = `data:${type.split(';')[0]};base64,${base64(bytes)}`;
+  const models = url.searchParams.get('model') ? [url.searchParams.get('model')] : SCAN_MODELS;
+  let lastErr = '';
+  for (const model of models) {
+    try {
+      const out = await env.AI.run(model, {
+        messages: [{ role: 'user', content: [{ type: 'text', text: SCAN_PROMPT }, { type: 'image_url', image_url: { url: dataUrl } }] }],
+        max_tokens: 600, temperature: 0,
+        chat_template_kwargs: { enable_thinking: false }, // answer straight away, no long "thinking"
+      });
+      const text = typeof out === 'string' ? out
+        : typeof out?.response === 'string' ? out.response
+        : out?.choices?.[0]?.message?.content || '';
+      const m = String(text).match(/\{[\s\S]*\}/);
+      if (!m) { lastErr = 'no answer'; continue; }
+      let card;
+      try { card = JSON.parse(m[0]); } catch { lastErr = 'bad answer'; continue; }
+      return json({ ok: true, model, card }, 200, cors);
+    } catch (e) {
+      lastErr = String(e.message || e);
+      if (/limit|quota|neuron|429/i.test(lastErr)) return json({ error: "Today's free AI scans are used up — back tomorrow. The phone's own reader still works.", limit: true }, 429, cors);
+    }
+  }
+  return json({ error: 'AI could not read the card', detail: lastErr.slice(0, 200) }, 502, cors);
+}
+
+// ---------------------------------------------------------------------------
 // PSA cert lookup
 async function handlePsa(req, env, url, cors) {
   if (!env.PSA_TOKEN) return json({ error: 'The PSA key is not set up on the worker yet (secret PSA_TOKEN)' }, 503, cors);
@@ -322,7 +377,7 @@ export default {
     const cors = {
       'Access-Control-Allow-Origin': allowed.includes(origin) ? origin : allowed[0],
       'Access-Control-Allow-Methods': 'GET, PUT, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-Sync-Code',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Sync-Code, X-Admin',
       Vary: 'Origin',
     };
     if (req.method === 'OPTIONS') return new Response(null, { headers: cors });
@@ -336,6 +391,10 @@ export default {
       if (origin && !allowed.includes(origin)) return json({ error: 'Origin not allowed' }, 403, cors);
       return handlePsa(req, env, url, cors);
     }
+    if (url.pathname === '/scan' && req.method === 'POST') {
+      if (origin && !allowed.includes(origin)) return json({ error: 'Origin not allowed' }, 403, cors);
+      return handleScan(req, env, url, cors);
+    }
     // Manual run of the daily job (for testing); needs the invite code.
     if (url.pathname === '/admin/run-daily' && req.method === 'POST') {
       if (!env.SYNC || !env.INVITE_CODE || req.headers.get('X-Admin') !== env.INVITE_CODE) return json({ error: 'Not allowed' }, 403, cors);
@@ -343,7 +402,7 @@ export default {
     }
     if (url.pathname !== '/search') {
       return json({ ok: true, service: 'shelf-value-ebay', keysSet: !!(env.EBAY_CLIENT_ID && env.EBAY_CLIENT_SECRET),
-        sync: !!env.SYNC, psa: !!env.PSA_TOKEN, vapidPublicKey: env.VAPID_PUBLIC || null }, 200, cors);
+        sync: !!env.SYNC, psa: !!env.PSA_TOKEN, ai: !!env.AI, vapidPublicKey: env.VAPID_PUBLIC || null }, 200, cors);
     }
     if (origin && !allowed.includes(origin)) return json({ error: 'Origin not allowed' }, 403, cors);
 
