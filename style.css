@@ -537,3 +537,12 @@ body { padding-bottom: calc(84px + max(env(safe-area-inset-bottom), 12px)); }
 .sky-dimg { background: #fff; }
 .sky-dimg-note { font-size: 11px; }
 td.thumb img.sky-tthumb { width: 46px; height: 46px; object-fit: contain; background: #fff; border-radius: 6px; }
+
+/* ---------- Scan: light / glare warning ---------- */
+.cam-light { position: absolute; left: 12px; right: 12px; bottom: calc(150px + env(safe-area-inset-bottom)); margin: 0; text-align: center;
+  font-size: 15px; font-weight: 700; color: #ffd166; text-shadow: 0 1px 3px #000; }
+.cam-light.bad { color: #ff7a7a; }
+.batch-row .why { display: block; color: #f5a623; font-size: 12px; }
+.asia-langs { margin: 8px 0; flex-wrap: wrap; }
+#setLangTabs { margin-bottom: 6px; }
+.tile b small.orig, .set-card small.orig { display: block; font-weight: 400; font-size: 11px; color: var(--muted); }
