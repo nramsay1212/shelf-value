@@ -8,7 +8,7 @@ const SETTINGS_KEY = 'shelf-value-settings';
 const REFRESH_KEY = 'shelf-value-last-refresh';
 const SETS_KEY = 'shelf-value-sets-v2';
 const API = 'https://api.tcgdex.net/v2/en';
-const APP_VERSION = 'v30'; // shown in Settings so you can check your phone has the newest app
+const APP_VERSION = 'v31'; // shown in Settings so you can check your phone has the newest app
 
 const DEFAULT_SETTINGS = { gFee: 25, gExtra: 5, gMin: 30, gP10: 30 };
 let settings = { ...DEFAULT_SETTINGS, ...readJSON(SETTINGS_KEY, {}) };
@@ -426,23 +426,37 @@ async function getLangCard(id) {
   return card;
 }
 
-async function getCard(id) {
+async function getCard(id, { quick = false } = {}) {
   if (isCustomCard(id)) return customCard(id);
   if (langOf(id)) {
     if (!cardCache.has(id)) cardCache.set(id, await getLangCard(id));
     return cardCache.get(id);
   }
-  if (cardCache.has(id)) return cardCache.get(id);
-  let card;
-  try { card = await getJSON(`${API}/cards/${encodeURIComponent(id)}`); }
-  catch (err) {
-    // Not in the main card database (e.g. Rayquaza-GX 177a): try the Pokémon TCG API instead.
-    card = await ptcgCard(id).catch(() => null);
-    if (!card) throw err;
+  let card = cardCache.get(id);
+  if (!card) {
+    try { card = await getJSON(`${API}/cards/${encodeURIComponent(id)}`); }
+    catch (err) {
+      // Not in the main card database (e.g. Rayquaza-GX 177a): try the Pokémon TCG API instead.
+      card = await ptcgCard(id).catch(() => null);
+      if (!card) throw err;
+    }
+    cardCache.set(id, card);
   }
-  cardCache.set(id, card);
+  // No TCGplayer price in the main database: borrow TCGplayer's market price from the Pokémon TCG API.
+  // (Skipped for whole-set price lists, which would send hundreds of requests.)
+  if (!quick && !card._ptcg && !card._tcgTried && !hasTcgplayer(card)) {
+    const p = await ptcgCard(id).catch(() => null);
+    card = p && Object.keys(p.pricing.tcgplayer).length
+      ? { ...card, pricing: { ...(card.pricing || {}), tcgplayer: p.pricing.tcgplayer }, _tcgFrom: 'ptcg', _tcgTried: true }
+      : { ...card, _tcgTried: !!p }; // try again later if the service didn't answer
+    cardCache.set(id, card);
+  }
   return card;
 }
+const hasTcgplayer = card => {
+  const ok = tp => Object.values(tp || {}).some(v => v && typeof v === 'object' && (v.marketPrice != null || v.midPrice != null));
+  return ok(card.pricing?.tcgplayer) || (card.variants_detailed || []).some(v => ok(v.pricing?.tcgplayer));
+};
 
 // ---------------------------------------------------------------------
 // Cards the main database (TCGdex) is missing, filled in from the Pokémon TCG API (free, same ids).
@@ -561,9 +575,17 @@ async function refreshItem(it) {
   const card = await getCard(it.cardId);
   if (!it.image && card.image) it.image = card.image;
   if (!it.rarity && card.rarity) it.rarity = card.rarity;
-  const opt = priceOptions(card).find(o => o.key === it.variant);
+  const opts = priceOptions(card);
+  let opt = opts.find(o => o.key === it.variant);
+  // A card saved when it had no price at all: use its first price now that one exists
+  // (unless you've been entering its value yourself).
+  if (!opt && opts.length && !(it.prices || []).some(p => p.source === 'Manual')) {
+    opt = opts.find(o => it.variant && o.key.endsWith(it.variant)) || opts[0];
+    it.variant = opt.key;
+    it.variantName = opt.label;
+  }
   if (opt) {
-    if (!opt.source) it.tcgId = opt.productId;
+    if (!opt.source || opt.source === 'TCGplayer (Pokémon TCG API)') it.tcgId = opt.productId || it.tcgId;
     upsertPrice(it, today(), opt.price, opt.source || 'TCGplayer market');
   }
 }
@@ -2063,7 +2085,7 @@ async function loadSetPrices(id) {
     while (queue.length) {
       const c = queue.shift();
       try {
-        const card = await getCard(c.id);
+        const card = await getCard(c.id, { quick: true });
         const opt = priceOptions(card)[0];
         entry.prices[c.id] = { p: opt ? opt.price : null, r: card.rarity || '' };
       } catch { /* skip */ }
@@ -4281,6 +4303,9 @@ loadSets().then(() => {
   fillBrowseSets();
   if (page === 'sets') renderSetsView();
   const last = +localStorage.getItem(REFRESH_KEY);
-  if (items.length && Date.now() - last > 12 * 36e5) refreshAll();
+  // Refresh twice a day, or right away if some of your cards still have no price.
+  // (at most every 2 hours, so cards with no price anywhere don't trigger it every time you open the app).
+  const unpriced = items.some(i => i.list === 'collection' && isAutoPriced(i) && !(i.prices || []).length);
+  if (items.length && (Date.now() - last > 12 * 36e5 || (unpriced && Date.now() - last > 2 * 36e5))) refreshAll();
 });
 setInterval(updateRefreshStatus, 60e3);
