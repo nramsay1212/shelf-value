@@ -8,7 +8,7 @@ const SETTINGS_KEY = 'shelf-value-settings';
 const REFRESH_KEY = 'shelf-value-last-refresh';
 const SETS_KEY = 'shelf-value-sets-v2';
 const API = 'https://api.tcgdex.net/v2/en';
-const APP_VERSION = 'v29'; // shown in Settings so you can check your phone has the newest app
+const APP_VERSION = 'v30'; // shown in Settings so you can check your phone has the newest app
 
 const DEFAULT_SETTINGS = { gFee: 25, gExtra: 5, gMin: 30, gP10: 30 };
 let settings = { ...DEFAULT_SETTINGS, ...readJSON(SETTINGS_KEY, {}) };
@@ -406,7 +406,7 @@ async function englishName(card) {
 // English set / card names for Asian sets (loaded the first time you open those sets).
 let asiaNamesReady = null;
 function ensureAsiaNames() {
-  if (!asiaNamesReady) asiaNamesReady = Promise.all([loadScript('pokenames.js?v=1'), loadScript('asia-sets.js?v=2')])
+  if (!asiaNamesReady) asiaNamesReady = Promise.all([loadScript('pokenames.js?v=1'), loadScript('asia-sets.js?v=3')])
     .catch(err => { asiaNamesReady = null; throw err; });
   return asiaNamesReady;
 }
@@ -1035,7 +1035,8 @@ $('#picked').addEventListener('click', e => {
 async function openItemForm(id = null, list = view === 'wishlist' ? 'wishlist' : 'collection') {
   editingId = id;
   itemForm.reset();
-  picked = null; pickedOpts = []; psaPending = null;
+  picked = null; pickedOpts = []; psaPending = null; lastAiRead = null;
+  $("#manualCard").hidden = true;
   $('#psaInfo').hidden = true;
   const it = id && items.find(i => i.id === id);
   $('#itemDialogTitle').textContent = it ? 'Edit' : 'Add';
@@ -1080,6 +1081,64 @@ itemForm.elements.condition.addEventListener('change', syncForm);
 $('#addBtn').addEventListener('click', () => openItemForm());
 
 // card search
+// Japanese / Chinese / Korean cards by their English name: "rowlet" also finds モクロー cards.
+// Searches the Asian language you last browsed in Sets first, then Japanese.
+const LANG_COL = { ja: 1, ko: 2, 'zh-tw': 3, 'zh-cn': 4 };
+async function asianNameSearch(q) {
+  await ensureAsiaNames().catch(() => {});
+  const rows = window.POKE_NAMES || [];
+  const lower = q.toLowerCase();
+  // The longest English Pokémon name inside what was typed ("rowlet", "charizard ex" -> Charizard).
+  let row = null;
+  rows.forEach(r => { const en = (r[0] || '').toLowerCase(); if (en && lower.includes(en) && (!row || en.length > row[0].length)) row = r; });
+  if (!row) return [];
+  const langs = [...new Set([ASIAN_LANGS.some(l => l.id === asiaLang) ? asiaLang : 'ja', 'ja'])];
+  const out = [];
+  await Promise.all(langs.map(async lang => {
+    const local = row[LANG_COL[lang]];
+    if (!local) return;
+    const list = await getJSON(`${API_ROOT}/${lang}/cards?name=${encodeURIComponent(local)}`).catch(() => []);
+    list.forEach(c => {
+      const id = `${lang}:${c.id}`, set = id.slice(0, id.lastIndexOf('-'));
+      out.push({ ...c, id, _lang: lang, setLabel: `${asiaSetEn(stripLang(set), stripLang(set))} (${langLabel(lang)})`,
+        nameEn: asiaCardEn(c.name) || c.name });
+    });
+  }));
+  // Newest sets first is hard to tell across languages; group by set code, highest number last.
+  return out.sort((a, b) => setIdOf(b.id).localeCompare(setIdOf(a.id)) || (parseInt(a.localId) || 0) - (parseInt(b.localId) || 0));
+}
+// ---- "Enter the card yourself": for cards no database has (e.g. Munch Rowlet, SM-P promos) ----
+let lastAiRead = null; // what the AI read on the last scan, to fill the form in
+function openManualCard(prefill = lastAiRead) {
+  const m = $('#manualCard');
+  m.hidden = false;
+  if (prefill) {
+    $('#mcName').value = prefill.nameEnglish && prefill.name && prefill.nameEnglish !== prefill.name
+      ? `${prefill.nameEnglish} (${prefill.name})` : (prefill.nameEnglish || prefill.name || '');
+    $('#mcNumber').value = [prefill.number, prefill.total].filter(Boolean).join('/');
+    const code = String(prefill.setCode || '').trim();
+    const promo = code.toUpperCase().replace(/\s+/g, '-').replace(/^([A-Z]+)P$/, '$1-P'); // "SMP" / "SM P" -> "SM-P"
+    $('#mcSet').value = code ? asiaSetEn(code, asiaSetEn(promo, code)) : '';
+    $('#mcLang').value = { ja: 'Japanese', zh: 'Chinese', ko: 'Korean' }[String(prefill.language || '').slice(0, 2)] || 'English';
+  }
+  m.scrollIntoView({ block: 'center' });
+  $('#mcName').focus();
+}
+$('#mcCancel').addEventListener('click', () => { $('#manualCard').hidden = true; });
+$('#mcUse').addEventListener('click', () => {
+  const name = $('#mcName').value.trim();
+  if (!name) { $('#mcName').focus(); return; }
+  const lang = $('#mcLang').value, setName = $('#mcSet').value.trim();
+  picked = { cardId: '', name, setName: setName + (lang !== 'English' ? ` (${lang})` : ''), number: $('#mcNumber').value.trim(), rarity: '', image: '' };
+  pickedOpts = [];
+  $('#manualCard').hidden = true;
+  showPicked(); syncForm();
+});
+
+const asianResultHtml = c =>`<button type="button" class="result" data-card="${esc(c.id)}">
+  ${cardImg(c.id, c.image)}
+  <b>${esc(c.nameEn)}</b><span>${esc(c.setLabel)} · #${esc(c.localId)}</span></button>`;
+
 async function searchCards() {
   const q = $('#cardQuery').value.trim();
   const setId = $('#setSelect').value;
@@ -1087,9 +1146,14 @@ async function searchCards() {
   if (!q && !setId) { box.innerHTML = '<p class="note">Type a card name, pick a set, or both.</p>'; return; }
   box.innerHTML = '<p class="note">Searching…</p>';
   try {
-    let cards;
+    let cards, asian = [];
     if (q) {
-      cards = (await getJSON(`${API}/cards?name=${encodeURIComponent(q)}`)).filter(c => !isPocket(setIdOf(c.id))).concat(customMatches(q));
+      const [en, as] = await Promise.all([
+        getJSON(`${API}/cards?name=${encodeURIComponent(q)}`).catch(() => []),
+        setId ? Promise.resolve([]) : asianNameSearch(q).catch(() => []),
+      ]);
+      cards = en.filter(c => !isPocket(setIdOf(c.id))).concat(customMatches(q));
+      asian = as;
       if (setId) cards = cards.filter(c => setIdOf(c.id) === setId);
     } else {
       cards = (await getJSON(`${API}/sets/${encodeURIComponent(setId)}`)).cards || [];
@@ -1103,7 +1167,11 @@ async function searchCards() {
         ${cardImg(c.id, c.image)}
         <b>${esc(c.name)}</b><span>${esc(s ? s.name : setIdOf(c.id))} · #${esc(c.localId)}</span></button>`;
     }).join('') + (cards.length > shown.length ? `<p class="note">Showing 150 of ${cards.length}. Pick a set to narrow it down.</p>` : '')
-      : '<p class="note">No cards found. Check the spelling, or try just the Pokémon\'s name.</p>';
+      : (asian.length ? '' : '<p class="note">No cards found. Check the spelling, or try just the Pokémon\'s name.</p>');
+    if (asian.length) {
+      box.innerHTML += `<p class="note result-head">🇯🇵 Japanese, Chinese &amp; Korean cards (${asian.length})</p>` + asian.slice(0, 120).map(asianResultHtml).join('');
+    }
+    box.innerHTML += '<p class="note">Not here? <button type="button" class="small-btn" data-manual>Enter the card yourself</button></p>';
   } catch (err) {
     box.innerHTML = `<p class="note">Couldn't reach the card database (${esc(err.message)}). Check your connection and try again.</p>`;
   }
@@ -1232,6 +1300,7 @@ async function openFormWithCard(cardId, list) {
 }
 
 $('#results').addEventListener('click', async e => {
+  if (e.target.closest('[data-manual]')) { openManualCard(); return; }
   const b = e.target.closest('[data-card]');
   if (!b) return;
   b.disabled = true;
@@ -2411,7 +2480,8 @@ function showScanResults(cards, note, warn = '', again = true) {
   const box = $('#results');
   box.innerHTML = cards.map(c => `<button type="button" class="result ${c.best ? 'best' : ''}" data-card="${esc(c.id)}">
       ${cardImg(c.id, c.image)}
-      <b>${esc(c.name)}</b><span>${esc(c.setName)} · #${esc(c.localId)}</span></button>`).join('');
+      <b>${esc(c.name)}</b><span>${esc(c.setName)} · #${esc(c.localId)}</span></button>`).join('')
+    + '<p class="note">Not the right card? <button type="button" class="small-btn" data-manual>Enter it yourself</button></p>';
   setScanStatus(note, warn, again);
 }
 
@@ -2724,7 +2794,8 @@ async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality =
   $('#results').innerHTML = '';
   try {
     setScanStatus(ocrWorker ? 'Reading the card…' : 'Getting the text reader ready (first time only, a few seconds)…');
-    const { matches, text, tilt, aiInfo } = await identifyCard(bmp, { cropped, onProgress: (i, n, msg) => setScanStatus(msg || `Reading the card… (${i}/${n})`) });
+    const { matches, text, tilt, aiInfo, ai } = await identifyCard(bmp, { cropped, onProgress: (i, n, msg) => setScanStatus(msg || `Reading the card… (${i}/${n})`) });
+    lastAiRead = ai || null;
 
     // Flatness warning: from the phone's tilt sensor at capture, or from crooked text in the photo.
     let warn = photoIssue;
@@ -2733,7 +2804,14 @@ async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality =
     else if (tilt && (Math.abs(tilt.angle) > 4 || tilt.spread > 4)) warn = 'The card looks tilted or not flat. Lay it on a table, hold your phone straight above it, and line it up with the frame.';
     setScanStatus('Looking up the card…');
     if (!matches.length) {
-      setScanStatus("Couldn't read this card. Try again with the card filling the frame, flat and without glare — or type the name above.\n" + (aiInfo || ''), warn, true);
+      if (ai) {
+        // The AI read it, but no database has that card (e.g. Munch Rowlet): offer to enter it with what was read.
+        setScanStatus(`This card isn't in any card database the app uses (often promos and event exclusives).\n${aiInfo}`, warn, true);
+        $('#results').innerHTML = '<p class="note"><button type="button" class="primary" data-manual>Add it with what the AI read</button></p>';
+      } else {
+        setScanStatus("Couldn't read this card. Try again with the card filling the frame, flat and without glare — or type the name above.\n" + (aiInfo || ''), warn, true);
+        $('#results').innerHTML = '<p class="note"><button type="button" class="small-btn" data-manual>Enter the card yourself</button></p>';
+      }
       return;
     }
     const best = matches[0];

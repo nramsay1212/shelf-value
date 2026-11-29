@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Shelf Value - Pokémon card collection tracker</title>
-  <link rel="stylesheet" href="style.css?v=29">
+  <link rel="stylesheet" href="style.css?v=30">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" href="icons/favicon-32.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
@@ -378,6 +378,20 @@
         </div>
         <p id="scanStatus" class="muted small" hidden></p>
         <div id="results" class="results"></div>
+        <div id="manualCard" class="manual-card" hidden>
+          <p class="muted small">For cards that aren't in any card database (some promos, event and Asian exclusives). You'll enter its value yourself.</p>
+          <div class="row">
+            <label class="grow">Card name <input id="mcName" autocomplete="off" placeholder="e.g. Rowlet (Munch: The Scream)"></label>
+            <label>Number <input id="mcNumber" autocomplete="off" placeholder="e.g. 288/SM-P"></label>
+          </div>
+          <div class="row">
+            <label class="grow">Set <input id="mcSet" autocomplete="off" placeholder="e.g. Sun &amp; Moon Promo"></label>
+            <label>Language
+              <select id="mcLang"><option>English</option><option>Japanese</option><option>Chinese</option><option>Korean</option><option>Other</option></select>
+            </label>
+          </div>
+          <div class="actions"><button type="button" id="mcCancel">Back to search</button><button type="button" id="mcUse" class="primary">Use this card</button></div>
+        </div>
       </div>
 
       <div id="picked" class="picked" hidden></div>
@@ -660,8 +674,8 @@
 
 
   <div id="tooltip" class="tooltip" hidden></div>
-  <script src="skylanders.js?v=29"></script>
-  <script src="app.js?v=29"></script>
+  <script src="skylanders.js?v=30"></script>
+  <script src="app.js?v=30"></script>
   <script>
     if ('serviceWorker' in navigator) {
       // When a new version is installed, reload once so it shows right away.

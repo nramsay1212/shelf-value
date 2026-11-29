@@ -566,3 +566,7 @@ dialog:not(.cam):not(#imgView) {
 }
 /* While a pop-up is open the page behind it can't move (set by the app). */
 body.no-scroll { position: fixed; left: 0; right: 0; overflow: hidden; }
+.manual-card { border: 1px dashed var(--border); border-radius: 10px; padding: 12px; margin-top: 8px; display: grid; gap: 10px; }
+.manual-card input, .manual-card select { font-size: 16px; }
+.results .result-head { grid-column: 1 / -1; font-weight: 600; margin-top: 8px; }
+.results > p.note { grid-column: 1 / -1; }
