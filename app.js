@@ -8,6 +8,7 @@ const SETTINGS_KEY = 'shelf-value-settings';
 const REFRESH_KEY = 'shelf-value-last-refresh';
 const SETS_KEY = 'shelf-value-sets-v2';
 const API = 'https://api.tcgdex.net/v2/en';
+const APP_VERSION = 'v29'; // shown in Settings so you can check your phone has the newest app
 
 const DEFAULT_SETTINGS = { gFee: 25, gExtra: 5, gMin: 30, gP10: 30 };
 let settings = { ...DEFAULT_SETTINGS, ...readJSON(SETTINGS_KEY, {}) };
@@ -432,9 +433,92 @@ async function getCard(id) {
     return cardCache.get(id);
   }
   if (cardCache.has(id)) return cardCache.get(id);
-  const card = await getJSON(`${API}/cards/${encodeURIComponent(id)}`);
+  let card;
+  try { card = await getJSON(`${API}/cards/${encodeURIComponent(id)}`); }
+  catch (err) {
+    // Not in the main card database (e.g. Rayquaza-GX 177a): try the Pokémon TCG API instead.
+    card = await ptcgCard(id).catch(() => null);
+    if (!card) throw err;
+  }
   cardCache.set(id, card);
   return card;
+}
+
+// ---------------------------------------------------------------------
+// Cards the main database (TCGdex) is missing, filled in from the Pokémon TCG API (free, same ids).
+// ---------------------------------------------------------------------
+const PTCG_API = 'https://api.pokemontcg.io/v2';
+// Pokémon TCG API set id -> our set id (they name a few sets differently).
+const ourSetFromPtcg = ptcgId => (sets.find(s => ptcgSet(s.id) === ptcgId) || {}).id || ptcgId;
+
+// Turn a Pokémon TCG API card into the shape the rest of the app uses.
+function fromPtcg(p, ourSet) {
+  const prices = p.tcgplayer?.prices || {};
+  const tcgplayer = {};
+  Object.entries(prices).forEach(([k, v]) => { if (v && (v.market != null || v.mid != null)) tcgplayer[k] = { marketPrice: v.market, midPrice: v.mid }; });
+  return {
+    id: `${ourSet}-${p.number}`, localId: p.number, name: p.name, rarity: p.rarity || '', image: '',
+    set: { id: ourSet, name: setById.get(ourSet)?.name || p.set?.name, cardCount: { official: p.set?.printedTotal, total: p.set?.total } },
+    pricing: { tcgplayer }, variants_detailed: [], _ptcg: true,
+  };
+}
+
+async function ptcgCard(id) {
+  const setId = setIdOf(id), local = id.slice(setId.length + 1);
+  const r = await fetch(`${PTCG_API}/cards/${encodeURIComponent(ptcgSet(setId) + '-' + local)}`);
+  if (!r.ok) throw new Error(`${r.status} from the Pokémon TCG API`);
+  return fromPtcg((await r.json()).data, setId);
+}
+
+// Add any cards the Pokémon TCG API lists for a set that the main database doesn't have (cached a week).
+const EXTRA_KEY = 'shelf-value-ptcg-extra-';
+async function addMissingCards(set) {
+  if (!set || set._extrasChecked || langOf(set.id) || CUSTOM_SETS[set.id]) return set;
+  let extra = readJSON(EXTRA_KEY + set.id, null);
+  if (!extra || !extra.n || Date.now() - extra.t > 7 * 864e5) {
+    try {
+      // That service has bad moments: try twice, and only remember an answer that actually listed the set.
+      let data = [];
+      for (let attempt = 0; attempt < 2 && !data.length; attempt++) {
+        if (attempt) await new Promise(r => setTimeout(r, 1200));
+        const r = await fetch(`${PTCG_API}/cards?q=set.id:${encodeURIComponent(ptcgSet(set.id))}&select=number,name,rarity&pageSize=250`).catch(() => null);
+        if (r?.ok) data = (await r.json().catch(() => ({}))).data || [];
+      }
+      if (!data.length) return set; // try again next time you open the set
+      const have = new Set((set.cards || []).map(c => normId(c.localId)));
+      extra = { t: Date.now(), n: data.length, cards: data.filter(c => !have.has(normId(c.number))).map(c => ({ number: c.number, name: c.name, rarity: c.rarity })) };
+      try { localStorage.setItem(EXTRA_KEY + set.id, JSON.stringify(extra)); } catch { /* storage full */ }
+    } catch { return set; }
+  }
+  const have = new Set((set.cards || []).map(c => normId(c.localId)));
+  extra.cards.filter(c => !have.has(normId(c.number))).forEach(c => set.cards.push({ id: `${set.id}-${c.number}`, localId: c.number, name: c.name, image: '', _ptcg: true }));
+  set._extrasChecked = true;
+  return set;
+}
+
+// "Card not listed? Add it by number": fetch that exact card (from either database) and open it.
+$('#setAddByNumber').addEventListener('click', async () => {
+  if (!browseSetId) return;
+  const num = (prompt('Card number as printed (just the part before the slash), e.g. 177a or TG05:') || '').trim().replace(/^#/, '').split('/')[0];
+  if (!num) return;
+  const set = await getSet(browseSetId).catch(() => null);
+  const hit = (set?.cards || []).find(c => normId(c.localId) === normId(num));
+  const id = hit ? hit.id : `${browseSetId}-${num}`;
+  try {
+    const card = await getCard(id);
+    if (set && !hit) { set.cards.push({ id: card.id, localId: card.localId, name: card.name, image: card.image || '', _ptcg: true }); renderSetGrid(); }
+    openPick(card.id);
+  } catch {
+    alert(`Couldn't find #${num} in this set in either card database. Check the number, or add it from the Collection tab with "+ Add".`);
+  }
+});
+
+// Search the Pokémon TCG API by name and number (used when the AI reads a card the main database lacks).
+async function ptcgSearch(name, number) {
+  const q = `name:"${name.replace(/"/g, '')}" number:${number}`;
+  const r = await fetch(`${PTCG_API}/cards?q=${encodeURIComponent(q)}&pageSize=20`);
+  if (!r.ok) return [];
+  return ((await r.json()).data || []).map(p => fromPtcg(p, ourSetFromPtcg(p.set?.id)));
 }
 
 // Each priced version of a card (Normal, Holo, Reverse Holo, 1st Edition, ...).
@@ -1902,7 +1986,7 @@ async function loadSetPrices(id) {
   entry = { t: Date.now(), prices: entry?.prices || {} };
   setPrices.set(id, entry);
   let set;
-  try { set = await getSet(id); } catch { pricesLoading = null; return; }
+  try { set = await addMissingCards(await getSet(id)); } catch { pricesLoading = null; return; }
   const queue = [...(set.cards || [])];
   let done = 0;
   const status = $('#setPriceStatus');
@@ -1942,7 +2026,7 @@ async function renderSetGrid() {
   const token = ++setRenderToken;
   if (!grid.querySelector('.tile')) grid.innerHTML = '<p class="note">Loading set…</p>';
   let set;
-  try { set = await getSet(browseSetId); }
+  try { set = await addMissingCards(await getSet(browseSetId)); }
   catch (err) { grid.innerHTML = `<p class="note">Couldn't load this set (${esc(err.message)}).</p>`; return; }
   if (token !== setRenderToken) return;
 
@@ -2334,7 +2418,7 @@ function showScanResults(cards, note, warn = '', again = true) {
 function setScanStatus(msg, warn = '', again = false) {
   const s = $('#scanStatus');
   s.hidden = false;
-  s.innerHTML = esc(msg) + (warn ? `<br><span class="scan-warn">⚠ ${esc(warn)}</span>` : '')
+  s.innerHTML = esc(msg).replace(/\n/g, '<br>') + (warn ? `<br><span class="scan-warn">⚠ ${esc(warn)}</span>` : '')
     + (again ? ' <button type="button" id="scanAgain" class="small-btn">&#128247; Scan again</button>' : '');
 }
 
@@ -2359,20 +2443,32 @@ function textTilt(data) {
 // AI reading (your Cloudflare worker's free AI allowance): a vision model reads the card's name,
 // number, set total, set code and language far better than the phone's text reader.
 // ---------------------------------------------------------------------
+// Why the AI wasn't used on the last scan ('' = it was). Shown on screen so a problem can't hide.
+let aiLastIssue = '';
 async function aiReadCard(bmp) {
-  if (!syncCode()) return null;                       // needs Back up & sync (keeps strangers off your allowance)
-  const k = Math.min(1, 1100 / Math.max(bmp.width, bmp.height));
-  const c = document.createElement('canvas');
-  c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
-  c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-  const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.85));
+  aiLastIssue = '';
+  if (!syncCode()) { aiLastIssue = 'Back up & sync is off on this phone (Settings tab) — AI scanning needs it.'; return null; }
+  let blob;
+  try {
+    const k = Math.min(1, 1100 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas');
+    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.85));
+    if (!blob) throw new Error('photo could not be prepared');
+  } catch (e) { aiLastIssue = 'Photo could not be prepared for the AI (' + e.message + ').'; return null; }
   const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 45000);
   try {
     const r = await fetch(`${syncUrl()}/scan`, { method: 'POST', body: blob, signal: ctrl.signal,
       headers: { 'Content-Type': 'image/jpeg', 'X-Sync-Code': syncCode() } });
     const j = await r.json().catch(() => ({}));
-    return r.ok && j.card ? j.card : null;
-  } catch { return null; } finally { clearTimeout(timer); }
+    if (r.ok && j.card) return j.card;
+    aiLastIssue = j.error ? j.error + (j.detail ? ` (${j.detail})` : '') : `AI service answered ${r.status}.`;
+    return null;
+  } catch (e) {
+    aiLastIssue = e.name === 'AbortError' ? 'AI took too long to answer.' : "Couldn't reach the AI service (no internet?).";
+    return null;
+  } finally { clearTimeout(timer); }
 }
 
 // Turn what the AI read into real cards, best first.
@@ -2432,6 +2528,15 @@ async function aiCandidates(ai) {
       });
     }
   }
+  // Nothing in the main database: the card may only be in the Pokémon TCG API (e.g. Rayquaza-GX 177a).
+  if (!out.size && lang === 'en' && lower) {
+    try {
+      (await ptcgSearch(nameEn, String(ai.number).replace(/^0+(?=\d)/, ''))).forEach(c => {
+        const ptotal = c.set?.cardCount?.official;
+        put(c, c.set?.name || setIdOf(c.id), 18 + (total && ptotal === total ? 6 : 0));
+      });
+    } catch { /* offline: nothing more to try */ }
+  }
   const list = [...out.values()].sort((a, b) => b.score - a.score);
   list.forEach((c, i) => { c.best = i === 0 && c.score >= 16 && (list.length === 1 || c.score - list[1].score >= 4); });
   return list;
@@ -2447,14 +2552,19 @@ async function identifyCard(bmp, opts = {}) {
   clearTimeout(slow);
   let aiList = [];
   if (ai) { try { aiList = await aiCandidates(ai); } catch { aiList = []; } }
-  if (aiList[0]?.best) return { matches: aiList, text: `${ai.number}/${ai.total}`, tilt: null, ai };
+  // What happened with the AI, in plain words, for the screen.
+  const aiInfo = ai
+    ? `🤖 AI read: ${ai.nameEnglish || ai.name || '?'} ${ai.number || '?'}/${ai.total || '?'}${ai.setCode ? ' · ' + ai.setCode : ''}`
+      + (aiList.length ? '' : ' — but no card with that number was found')
+    : `⚠ AI not used: ${aiLastIssue || 'no answer'}`;
+  if (aiList[0]?.best) return { matches: aiList, text: `${ai.number}/${ai.total}`, tilt: null, ai, aiInfo };
   const res = await identifyCardText(bmp, opts);
-  if (!aiList.length) return { ...res, ai };
+  if (!aiList.length) return { ...res, ai, aiInfo };
   // Both readers: AI candidates first (they're the stronger read), then the rest; the artwork check settles it.
   const seen = new Set(aiList.map(c => c.id));
   let merged = [...aiList, ...res.matches.filter(c => !seen.has(c.id)).map(c => ({ ...c, best: false }))];
   try { merged = await rankByArtwork(bmp, merged, { cropped: opts.cropped }); } catch { /* keep order */ }
-  return { ...res, matches: merged, ai };
+  return { ...res, matches: merged, ai, aiInfo };
 }
 
 async function identifyCardText(bmp, { cropped = false, onProgress = () => {} } = {}) {
@@ -2614,7 +2724,7 @@ async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality =
   $('#results').innerHTML = '';
   try {
     setScanStatus(ocrWorker ? 'Reading the card…' : 'Getting the text reader ready (first time only, a few seconds)…');
-    const { matches, text, tilt } = await identifyCard(bmp, { cropped, onProgress: (i, n, msg) => setScanStatus(msg || `Reading the card… (${i}/${n})`) });
+    const { matches, text, tilt, aiInfo } = await identifyCard(bmp, { cropped, onProgress: (i, n, msg) => setScanStatus(msg || `Reading the card… (${i}/${n})`) });
 
     // Flatness warning: from the phone's tilt sensor at capture, or from crooked text in the photo.
     let warn = photoIssue;
@@ -2623,7 +2733,7 @@ async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality =
     else if (tilt && (Math.abs(tilt.angle) > 4 || tilt.spread > 4)) warn = 'The card looks tilted or not flat. Lay it on a table, hold your phone straight above it, and line it up with the frame.';
     setScanStatus('Looking up the card…');
     if (!matches.length) {
-      setScanStatus("Couldn't read this card. Try again with the card filling the frame, flat and without glare — or type the name above.", warn, true);
+      setScanStatus("Couldn't read this card. Try again with the card filling the frame, flat and without glare — or type the name above.\n" + (aiInfo || ''), warn, true);
       return;
     }
     const best = matches[0];
@@ -2633,7 +2743,7 @@ async function scanImage(bmp, { cropped = false, tiltAtCapture = null, quality =
       : n
         ? `Not sure about this one — the number read as ${n.local}/${n.total}. Check the card below is right, or scan again.`
         : `Not sure about this one — couldn't read the card number. Pick the right "${$('#cardQuery').value}" below, or scan again.`;
-    showScanResults(matches, note, warn || (best.best ? '' : 'Shiny cards (reverse holos especially) are harder to read — tilt the card slightly away from the light to cut the glare.'));
+    showScanResults(matches, note + (aiInfo ? '\n' + aiInfo : ''), warn || (best.best ? '' : 'Shiny cards (reverse holos especially) are harder to read — tilt the card slightly away from the light to cut the glare.'));
   } catch (err) {
     setScanStatus('Scan failed: ' + err.message);
   }
@@ -3302,7 +3412,8 @@ async function processRapid() {
       const r = rapid.results.find(x => x.status === 'pending');
       if (!r) break;
       try {
-        const { matches } = await identifyCard(r.bmp, { cropped: true });
+        const { matches, aiInfo } = await identifyCard(r.bmp, { cropped: true });
+        r.aiInfo = aiInfo || "";
         r.matches = matches.slice(0, 12);
         // Only pre-pick when the scan is sure; otherwise you choose, so a wrong guess can't sneak in.
         r.choice = matches[0]?.best ? matches[0].id : null;
@@ -3333,7 +3444,8 @@ function renderBatch() {
     const opts = (r.choice ? '' : '<option value="" selected>— Pick the right card —</option>') +
       r.matches.map(m => `<option value="${esc(m.id)}" ${m.id === r.choice ? 'selected' : ''}>${esc(m.name)} — ${esc(m.setName)} #${esc(m.localId)}</option>`).join('');
     const chosen = r.matches.find(m => m.id === r.choice);
-    const why = r.why ? `<span class="why">${esc(r.why)}</span>` : '';
+    const why = (r.why ? `<span class="why">${esc(r.why)}</span>` : '')
+      + (r.aiInfo ? `<span class="${r.aiInfo.startsWith('⚠') ? 'why' : 'muted small'}" style="display:block">${esc(r.aiInfo)}</span>` : '');
     return `<div class="batch-row ${r.status === 'pending' ? 'pending' : ''} ${r.status === 'fail' ? 'fail' : ''}" data-rid="${r.id}">
       ${chosen ? cardImg(chosen.id, chosen.image, { lazy: false }) : `<img src="${r.thumb}" alt="">`}
       <div class="who">${r.status === 'pending' ? '<b>Reading…</b>'
@@ -4044,7 +4156,8 @@ function showPage(p, { scroll = true } = {}) {
   $$('#bottomNav button').forEach(b => b.classList.toggle('on', b.dataset.page === p));
   if (p === 'sets') renderSetsView();
   if (p === 'sky') renderSky();
-  if (p === 'settings') { renderSyncSettings(); fillWorkerSetting(); renderAlertsSetting(); storeSyncMeta(); }
+  if (p === 'settings') { renderSyncSettings(); fillWorkerSetting(); renderAlertsSetting(); storeSyncMeta();
+    $('#appVersion').textContent = `App version ${APP_VERSION} · AI scanning: ${syncCode() ? 'on (uses your sync code)' : 'off — turn on Back up & sync below'}`; }
   if (p === 'collection') render();
   if (scroll) window.scrollTo({ top: 0 });
 }
